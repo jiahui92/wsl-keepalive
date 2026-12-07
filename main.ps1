@@ -1,14 +1,9 @@
-param(
-    [switch]$BackgroundLoop
-)
-
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $ScriptDir) { $ScriptDir = (Get-Location).Path }
 
-$ScriptPath = Join-Path $ScriptDir "main.ps1"
 $LogPath = Join-Path $ScriptDir "wsl-keepalive.log"
-$TaskName = "WSL-KeepAlive-Boot"
-$FullTaskPath = "\$TaskName"
+# Startup-folder shortcut used for "Start at Login" (no Task Scheduler, no elevation).
+$StartupShortcutPath = Join-Path ([Environment]::GetFolderPath("Startup")) "WSL Keep-Alive.lnk"
 
 $MaxLogBytes = 262144   # 256 KB cap
 $KeepLogLines = 500     # Keep most recent 500 lines after trimming
@@ -73,6 +68,9 @@ function Invoke-WslPing {
         $psi.UseShellExecute = $false
         $psi.RedirectStandardError = $true
         $psi.RedirectStandardOutput = $true
+        # wsl.exe emits UTF-16LE; decode it so log entries aren't spaced out
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::Unicode
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::Unicode
 
         $proc = [System.Diagnostics.Process]::Start($psi)
         if ($proc) {
@@ -96,15 +94,6 @@ function Invoke-WslPing {
         }
     } catch {
         Write-KeepAliveLog "Ping exception for WSL ($Distro): $($_.Exception.Message)"
-    }
-}
-
-# --- Headless Boot Loop Mode (used by Task Scheduler before login) ---
-if ($BackgroundLoop) {
-    Write-KeepAliveLog "Started background boot keep-alive loop (5s) for distro '$Distro'."
-    while ($true) {
-        Invoke-WslPing
-        Start-Sleep -Seconds 5
     }
 }
 
@@ -136,132 +125,68 @@ function New-WslTrayIcon {
     return $icon
 }
 
-# --- Boot Task Scheduler (runs main.ps1 -BackgroundLoop before login) ---
-function Test-BootTaskEnabled {
-    try {
-        $qOut = & schtasks.exe /Query /TN $FullTaskPath /FO CSV /NH 2>&1
-        $qCode = $LASTEXITCODE
-        $qJoined = ($qOut -join " ")
-        if ($qCode -eq 0 -and ($qJoined -match [regex]::Escape($TaskName))) {
-            return $true
-        }
-        if ($qJoined -match "Access is denied") {
-            return $true
-        }
-
-        $qOutAlt = & schtasks.exe /Query /TN $TaskName /FO CSV /NH 2>&1
-        $qCodeAlt = $LASTEXITCODE
-        $qJoinedAlt = ($qOutAlt -join " ")
-        if ($qCodeAlt -eq 0 -and ($qJoinedAlt -match [regex]::Escape($TaskName))) {
-            return $true
-        }
-        if ($qJoinedAlt -match "Access is denied") {
-            return $true
-        }
-
-        return $false
-    } catch {
-        Write-KeepAliveLog "Test-BootTaskEnabled error: $($_.Exception.Message)"
-        return $false
-    }
+# --- Start at Login (Startup folder shortcut; no Task Scheduler, no elevation) ---
+function Test-StartupShortcutEnabled {
+    return (Test-Path -LiteralPath $StartupShortcutPath)
 }
 
 function Update-TrayTooltip {
-    param([bool]$BootEnabled)
-    $bootText = if ($BootEnabled) { "Boot: ON" } else { "Boot: OFF" }
-    $tip = "WSL ($Distro) | 5s | $bootText"
+    param([bool]$StartupEnabled)
+    $startupText = if ($StartupEnabled) { "Login: ON" } else { "Login: OFF" }
+    $tip = "WSL ($Distro) | 5s | $startupText"
     if ($tip.Length -gt 63) {
         $tip = $tip.Substring(0, 63)
     }
     $notifyIcon.Text = $tip
 }
 
-function Invoke-ElevatedTaskAction {
-    param([ValidateSet("Enable", "Disable")][string]$Action)
-
-    $resultFile = Join-Path ([System.IO.Path]::GetTempPath()) "wsl-keepalive-task-result.txt"
-    if (Test-Path -LiteralPath $resultFile) {
-        Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
-    }
-
-    $safeScriptPath = $ScriptPath.Replace("'", "''")
-    $taskRunCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File '$safeScriptPath' -BackgroundLoop"
-
-    $psPayload = if ($Action -eq "Enable") {
-        "`$out = & schtasks.exe /Create /TN '$FullTaskPath' /TR `"$taskRunCmd`" /SC ONSTART /RU SYSTEM /RL HIGHEST /F 2>&1; " +
-        "`$code = `$LASTEXITCODE; " +
-        "Set-Content -LiteralPath '$resultFile' -Value (`"CODE=`$code | `" + (`$out -join `" `")) -Encoding UTF8; " +
-        "exit `$code"
-    } else {
-        "`$out = & schtasks.exe /Delete /TN '$FullTaskPath' /F 2>&1; " +
-        "`$code = `$LASTEXITCODE; " +
-        "Set-Content -LiteralPath '$resultFile' -Value (`"CODE=`$code | `" + (`$out -join `" `")) -Encoding UTF8; " +
-        "exit `$code"
-    }
-
-    $encodedCmd = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($psPayload))
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "powershell.exe"
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand $encodedCmd"
-    $psi.Verb = "runas"
-    $psi.UseShellExecute = $true
-
-    try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if ($proc) {
-            $proc.WaitForExit()
-            $exitCode = $proc.ExitCode
-            $proc.Dispose()
-        } else {
-            $exitCode = 1
-        }
-
-        if (Test-Path -LiteralPath $resultFile) {
-            $detail = (Get-Content -LiteralPath $resultFile -Raw -ErrorAction SilentlyContinue).Trim()
-            Write-KeepAliveLog "Task Scheduler ($Action) result: $detail"
-            Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
-        }
-
-        return ($exitCode -eq 0)
-    } catch {
-        Write-KeepAliveLog "Task Scheduler elevation cancelled or failed: $($_.Exception.Message)"
-        return $false
-    }
-}
-
-function Sync-BootTaskUI {
+function Sync-StartupUI {
     param([string]$Reason = "")
-    $exists = [bool](Test-BootTaskEnabled)
-    $bootTaskItem.Checked = $exists
-    Update-TrayTooltip -BootEnabled $exists
+    $exists = [bool](Test-StartupShortcutEnabled)
+    $startupItem.Checked = $exists
+    Update-TrayTooltip -StartupEnabled $exists
     if ($Reason) {
-        Write-KeepAliveLog "Synced UI ($Reason): BootTaskEnabled=$exists"
+        Write-KeepAliveLog "Synced UI ($Reason): StartAtLogin=$exists"
     }
     return $exists
 }
 
-function Set-BootTaskEnabled {
+function Set-StartupEnabled {
     param([bool]$Enable)
-    $desiredAction = if ($Enable) { "Enable" } else { "Disable" }
-    $ok = Invoke-ElevatedTaskAction -Action $desiredAction
+    $ok = $true
 
-    if ($ok) {
+    try {
         if ($Enable) {
-            Write-KeepAliveLog "Boot Task Scheduler '$TaskName' registered (-BackgroundLoop, 5s) for distro '$Distro'."
+            $launcherPath = Join-Path $ScriptDir "start.vbs"
+            if (-not (Test-Path -LiteralPath $launcherPath)) {
+                throw "Launcher not found: $launcherPath"
+            }
+            $wshShell = New-Object -ComObject WScript.Shell
+            $shortcut = $wshShell.CreateShortcut($StartupShortcutPath)
+            $shortcut.TargetPath = Join-Path $env:WINDIR "System32\wscript.exe"
+            $shortcut.Arguments = "`"$launcherPath`""
+            $shortcut.WorkingDirectory = $ScriptDir
+            $shortcut.Description = "WSL Keep-Alive"
+            $shortcut.Save()
+            Write-KeepAliveLog "Start at Login enabled (shortcut: $StartupShortcutPath)."
         } else {
-            Write-KeepAliveLog "Boot Task Scheduler '$TaskName' removed."
+            if (Test-Path -LiteralPath $StartupShortcutPath) {
+                Remove-Item -LiteralPath $StartupShortcutPath -Force
+            }
+            Write-KeepAliveLog "Start at Login disabled."
         }
-        return (Sync-BootTaskUI -Reason "after $desiredAction")
-    } else {
+    } catch {
+        $ok = $false
+        Write-KeepAliveLog "Start at Login update failed: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show(
-            "Could not update Task Scheduler '$TaskName'. Check Show Log for details.",
+            "Could not update the Startup shortcut. Check Show Log for details.",
             "WSL Keep-Alive",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
         ) | Out-Null
-        return (Sync-BootTaskUI -Reason "after failed $desiredAction")
     }
+
+    return (Sync-StartupUI -Reason $(if ($ok) { "after update" } else { "after failed update" }))
 }
 
 try {
@@ -277,11 +202,11 @@ try {
     $statusItem = $menu.Items.Add("Keep-Alive: Active (5s ping)")
     $statusItem.Enabled = $false
 
-    $bootTaskItem = $menu.Items.Add("Start at Boot")
-    $bootTaskItem.CheckOnClick = $false
-    $bootTaskItem.Add_Click({
-        $nextState = -not $bootTaskItem.Checked
-        [void](Set-BootTaskEnabled -Enable $nextState)
+    $startupItem = $menu.Items.Add("Start at Login")
+    $startupItem.CheckOnClick = $false
+    $startupItem.Add_Click({
+        $nextState = -not $startupItem.Checked
+        [void](Set-StartupEnabled -Enable $nextState)
     })
 
     $showLogItem = $menu.Items.Add("Show Log")
@@ -307,9 +232,9 @@ try {
     $notifyIcon.ContextMenuStrip = $menu
 
     # Sync initial state and refresh whenever menu opens
-    [void](Sync-BootTaskUI -Reason "startup")
+    [void](Sync-StartupUI -Reason "startup")
     $menu.Add_Opening({
-        [void](Sync-BootTaskUI -Reason "menu-open")
+        [void](Sync-StartupUI -Reason "menu-open")
     })
 
     # Show balloon tip once tray icon is ready
